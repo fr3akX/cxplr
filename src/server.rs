@@ -4,12 +4,14 @@
 use crate::engine::Usage;
 use crate::explore::{Explorer, Lineage};
 use crate::lsp::Lsp;
+use crate::progress::{self, fmt_duration, fmt_usage, JobLine};
 use crate::{ask, atlas, search, trace, verify, walk};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use indicatif::ProgressBar;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,6 +28,7 @@ pub struct AppState {
     ex: Arc<Explorer>,
     lsp: Lsp,
     jobs: Mutex<Jobs>,
+    activity: Arc<Activity>,
 }
 
 /// Handlers use the explorer's repository, cache and engine sessions directly.
@@ -46,12 +49,16 @@ struct Jobs {
 
 struct Job {
     id: u64,
-    /// `explore` or `ask`.
+    /// `explore`, `ask`, `trace` or `walk`.
     kind: &'static str,
     scope: String,
+    /// What the job is about, for the terminal.
+    label: String,
     cancel: Notify,
     started: Instant,
     inner: Mutex<JobInner>,
+    bar: ProgressBar,
+    activity: Arc<Activity>,
 }
 
 struct JobInner {
@@ -61,24 +68,113 @@ struct JobInner {
     result: Option<Value>,
     /// Token usage of the engine turn running now (or last).
     usage: Option<Usage>,
+    line: JobLine,
 }
 
 impl Job {
     fn push(&self, line: String) {
         let mut inner = self.inner.lock().unwrap();
+        inner.line.step(&line);
+        self.bar.set_message(inner.line.render());
         if inner.progress.len() < MAX_PROGRESS {
             inner.progress.push(line);
         }
     }
 
     fn set_usage(&self, usage: Usage) {
-        self.inner.lock().unwrap().usage = Some(usage);
+        let mut inner = self.inner.lock().unwrap();
+        inner.usage = Some(usage);
+        inner.line.set_usage(usage);
+        self.bar.set_message(inner.line.render());
+        self.activity.live(self.id, inner.line.total());
+    }
+}
+
+/// The terminal side of the jobs: a status line with one spinner per running job.
+struct Activity {
+    lines: progress::Display,
+    url: String,
+    board: Mutex<Board>,
+}
+
+#[derive(Default)]
+struct Board {
+    done: usize,
+    failed: usize,
+    /// Token totals of finished jobs.
+    finished: (u64, u64, u64),
+    /// Tokens of the jobs running now, by job id.
+    live: HashMap<u64, (u64, u64, u64)>,
+}
+
+impl Activity {
+    fn new(url: String) -> Arc<Activity> {
+        let activity = Activity { lines: progress::Display::new("{wide_msg}"), url, board: Mutex::default() };
+        activity.refresh(&Board::default());
+        Arc::new(activity)
+    }
+
+    /// `serving http://… · 2 running · 5 done · 1 failed · 226k in (37% cached) / 3k out`
+    fn refresh(&self, board: &Board) {
+        let (mut input, mut cached, mut output) = board.finished;
+        for (i, c, o) in board.live.values() {
+            input += i;
+            cached += c;
+            output += o;
+        }
+        let mut parts = vec![format!("serving {}", self.url), format!("{} running", board.live.len()), format!("{} done", board.done)];
+        if board.failed > 0 {
+            parts.push(format!("{} failed", board.failed));
+        }
+        if input + output > 0 {
+            parts.push(fmt_usage(input, cached, output));
+        }
+        self.lines.head.set_message(parts.join(" · "));
+    }
+
+    fn start(&self, id: u64, name: &str, label: &str) -> ProgressBar {
+        let mut board = self.board.lock().unwrap();
+        board.live.insert(id, (0, 0, 0));
+        self.refresh(&board);
+        self.lines.start(name, label)
+    }
+
+    fn live(&self, id: u64, tokens: (u64, u64, u64)) {
+        let mut board = self.board.lock().unwrap();
+        board.live.insert(id, tokens);
+        self.refresh(&board);
+    }
+
+    fn finished(&self, job: &Job, inner: &JobInner) {
+        job.bar.finish_and_clear();
+        let tokens = inner.line.total();
+        let took = fmt_duration(job.started.elapsed());
+        let spent = if tokens.0 + tokens.2 > 0 { format!(", {} tokens", fmt_usage(tokens.0, tokens.1, tokens.2)) } else { String::new() };
+        let line = match inner.status {
+            "done" => format!("  ✓ {} ({took}{spent})", job.label),
+            "cancelled" => format!("  – {} cancelled ({took}{spent})", job.label),
+            _ => format!("  ✗ {} ({took}{spent}): {}", job.label, inner.error.as_deref().unwrap_or("failed")),
+        };
+        {
+            let mut board = self.board.lock().unwrap();
+            board.live.remove(&job.id);
+            board.finished.0 += tokens.0;
+            board.finished.1 += tokens.1;
+            board.finished.2 += tokens.2;
+            match inner.status {
+                "done" => board.done += 1,
+                "failed" => board.failed += 1,
+                _ => {}
+            }
+            self.refresh(&board);
+        }
+        self.lines.say(line);
     }
 }
 
 impl AppState {
-    pub fn new(ex: Arc<Explorer>, lsp: Lsp) -> Arc<AppState> {
-        Arc::new(AppState { ex, lsp, jobs: Mutex::default() })
+    pub fn new(ex: Arc<Explorer>, lsp: Lsp, url: String) -> Arc<AppState> {
+        Arc::new(AppState { ex, lsp, jobs: Mutex::default(), activity: Activity::new(url) })
     }
 
     fn running_job(&self, scope: &str) -> Option<u64> {
@@ -86,15 +182,20 @@ impl AppState {
     }
 
     /// Register a job; the caller holds `jobs` so dedupe checks and insertion are atomic.
-    fn new_job(jobs: &mut Jobs, kind: &'static str, scope: String) -> Arc<Job> {
+    /// `name` heads its spinner in the terminal, `label` its finished line.
+    fn new_job(&self, jobs: &mut Jobs, kind: &'static str, scope: String, name: &str, label: String) -> Arc<Job> {
         jobs.next_id += 1;
+        let id = jobs.next_id;
         let job = Arc::new(Job {
-            id: jobs.next_id,
+            id,
             kind,
             scope,
+            bar: self.activity.start(id, name, &label),
+            label,
             cancel: Notify::new(),
             started: Instant::now(),
-            inner: Mutex::new(JobInner { status: "running", progress: Vec::new(), error: None, result: None, usage: None }),
+            inner: Mutex::new(JobInner { status: "running", progress: Vec::new(), error: None, result: None, usage: None, line: JobLine::default() }),
+            activity: self.activity.clone(),
         });
         jobs.by_id.insert(job.id, job.clone());
         job
@@ -114,6 +215,7 @@ impl AppState {
                     inner.error = Some(e);
                 }
             }
+            self.activity.finished(job, &inner);
         }
         if job.kind != "ask" {
             self.jobs.lock().unwrap().running.remove(&job.scope);
@@ -127,7 +229,17 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>)
     (status, Json(json!({ "error": msg.into() })))
 }
 
+/// `text` on one line, cut to `max` characters.
+fn short(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
+    }
+}
+
 pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Result<()> {
+    let activity = state.activity.clone();
     let app = Router::new()
         .route("/", get(|| asset("text/html; charset=utf-8", include_str!("../web/index.html"))))
         .route("/app.js", get(|| asset("text/javascript; charset=utf-8", include_str!("../web/app.js"))))
@@ -149,11 +261,13 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> std::io::Resu
         .route("/api/lsp/references", post(lsp_references))
         .route("/api/lsp/outline", get(lsp_outline))
         .with_state(state);
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
-        .await
+        .await;
+    activity.lines.clear();
+    served
 }
 
 async fn asset(content_type: &'static str, body: &'static str) -> Response {
@@ -218,6 +332,10 @@ async fn explore(State(st): State<Arc<AppState>>, Json(req): Json<ExploreRequest
     } else {
         Some(st.lineage(&req.scope).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?)
     };
+    let trail: Vec<&str> = match &lineage {
+        Some(l) => l.crumbs.iter().map(|(name, _)| name.as_str()).collect(),
+        None => vec![st.repo.name.as_str()],
+    };
     let job = {
         let mut jobs = st.jobs.lock().unwrap();
         if let Some(&id) = jobs.running.get(&req.scope) {
@@ -226,7 +344,8 @@ async fn explore(State(st): State<Arc<AppState>>, Json(req): Json<ExploreRequest
         if !req.force && st.cache.state(&st.repo, &req.scope).is_some() {
             return Ok(Json(json!({ "status": "ready" })));
         }
-        let job = AppState::new_job(&mut jobs, "explore", req.scope.clone());
+        let name = format!("map · {}", trail.last().copied().unwrap_or_default());
+        let job = st.new_job(&mut jobs, "explore", req.scope.clone(), &name, format!("map · {}", trail.join(" › ")));
         jobs.running.insert(job.scope.clone(), job.id);
         job
     };
@@ -294,7 +413,8 @@ async fn ask_question(State(st): State<Arc<AppState>>, Json(req): Json<ask::Requ
             }
         }
     };
-    let job = AppState::new_job(&mut st.jobs.lock().unwrap(), "ask", req.context.scope.clone());
+    let label = format!("question · {}", short(&req.question, 60));
+    let job = st.new_job(&mut st.jobs.lock().unwrap(), "ask", req.context.scope.clone(), &label, label.clone());
     let id = job.id;
     tokio::spawn(async move {
         let result = answer_question(&st, &job, req, selection).await;
@@ -380,7 +500,8 @@ async fn start_trace(State(st): State<Arc<AppState>>, Json(req): Json<TraceReque
         if let Some(&id) = jobs.running.get(&job_key) {
             return Ok(Json(json!({ "status": "running", "job": id })));
         }
-        let job = AppState::new_job(&mut jobs, "trace", job_key.clone());
+        let label = format!("examples · {}", map.flows[flow].name);
+        let job = st.new_job(&mut jobs, "trace", job_key.clone(), &label, label.clone());
         jobs.running.insert(job_key, job.id);
         job
     };
@@ -467,7 +588,8 @@ async fn start_walk(State(st): State<Arc<AppState>>, Json(req): Json<WalkRequest
         if let Some(&id) = jobs.running.get(&job_key) {
             return Ok(Json(json!({ "status": "running", "job": id })));
         }
-        let job = AppState::new_job(&mut jobs, "walk", job_key.clone());
+        let label = format!("walkthrough · {} · {}", map.flows[flow].name, scenario.name);
+        let job = st.new_job(&mut jobs, "walk", job_key.clone(), &label, label.clone());
         jobs.running.insert(job_key, job.id);
         job
     };

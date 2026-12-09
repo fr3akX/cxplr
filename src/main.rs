@@ -16,6 +16,7 @@ mod map;
 mod native;
 mod openai;
 mod prompt;
+mod progress;
 mod repo;
 mod repo_tools;
 mod search;
@@ -43,8 +44,10 @@ struct Args {
     /// Address to serve the UI on; keep it on loopback
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    #[arg(long, default_value_t = 7878)]
-    port: u16,
+    /// Port to serve the UI on (default: the port this project was served on before,
+    /// else a free one; it is kept in the cache so the browser's saved layouts stay)
+    #[arg(long)]
+    port: Option<u16>,
     /// Agent: codex app-server, claude -p, native Anthropic Messages, or an
     /// OpenAI-compatible Chat Completions server (default: the configured engine,
     /// else codex)
@@ -94,7 +97,7 @@ struct Args {
     #[arg(long)]
     cache_dir: Option<PathBuf>,
     /// Index the project before serving: explore the system map and every
-    /// component down to --depth, then open the browser
+    /// component down to --depth, then serve and open the browser
     #[arg(long)]
     index: bool,
     /// Index and exit without serving
@@ -122,9 +125,9 @@ struct Args {
     /// Forget the project's file-type filter: every file counts again
     #[arg(long, conflicts_with_all = ["file_types", "skip_file_types"])]
     all_file_types: bool,
-    /// Open the browser once the server is up (always after --index)
+    /// Serve without opening the browser
     #[arg(long)]
-    open: bool,
+    no_open: bool,
     /// Language server for a language, e.g. `python=pyright-langserver --stdio`;
     /// an empty command disables it. Languages: rust, python, typescript, go, c, scala
     #[arg(long = "lsp", value_name = "LANG=COMMAND", value_parser = parse_lsp)]
@@ -183,9 +186,14 @@ fn parse_lsp(raw: &str) -> Result<(String, String), String> {
 }
 
 fn open_browser(url: &str) {
+    // Without a display (ssh, containers), xdg-open may start a terminal browser.
+    if cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let opened = std::process::Command::new(opener)
         .arg(url)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -193,6 +201,29 @@ fn open_browser(url: &str) {
     if !opened {
         println!("could not start `{opener}`; open {url} yourself");
     }
+}
+
+/// Listen on `port` when given. Otherwise on the port saved for the project (the
+/// browser keeps layouts per origin), else on a free one, which is saved when none was.
+async fn listen(host: &str, port: Option<u16>, cache_dir: &Path) -> Result<tokio::net::TcpListener, Box<dyn std::error::Error>> {
+    use tokio::net::TcpListener;
+    if let Some(port) = port {
+        return TcpListener::bind((host, port)).await.map_err(|e| format!("{host}:{port}: {e}").into());
+    }
+    let file = cache_dir.join("port");
+    let saved = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|&p| p != 0);
+    if let Some(port) = saved {
+        // Taken (another cxplr serving this project?): a free port for this run only.
+        if let Ok(listener) = TcpListener::bind((host, port)).await {
+            return Ok(listener);
+        }
+    }
+    let listener = TcpListener::bind((host, 0)).await.map_err(|e| format!("{host}: {e}"))?;
+    if saved.is_none() {
+        let port = listener.local_addr()?.port();
+        std::fs::write(&file, format!("{port}\n")).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(listener)
 }
 
 async fn rebuild_atlas(ex: &Arc<explore::Explorer>) {
@@ -441,12 +472,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (lang, cmd) in servers {
         println!("language server: {lang} = {cmd}");
     }
-    let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
+    let listener = listen(&args.host, args.port, &cache_dir).await?;
     let url = format!("http://{}", listener.local_addr()?);
     println!("open {url}");
-    if args.open || args.index {
+    if !args.no_open {
         open_browser(&url);
     }
-    server::serve(listener, server::AppState::new(ex, lsp)).await?;
+    server::serve(listener, server::AppState::new(ex, lsp, url)).await?;
     Ok(())
 }

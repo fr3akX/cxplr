@@ -281,11 +281,15 @@ checksums and `cxplr-installer.sh`. After changing `dist-workspace.toml`, run
 ## Quick start
 
 ```sh
-cxplr /path/to/repo --index   # map the project, then open the browser
-cxplr /path/to/repo           # later: browse the cache at http://127.0.0.1:7878
+cxplr /path/to/repo --index   # map the project, then serve and open the browser
+cxplr /path/to/repo           # later: browse the cache (opens the browser)
 ```
 
 `--index` prints progress for each exploration and opens the browser when done.
+The server listens on a free port, which is kept in the cache (`.cxplr/port`) and reused
+by later runs of the project, so the browser's saved layouts and hidden components (kept
+per address) stay; if that port is taken, the run uses another free one. `--port N`
+picks one, `--no-open` skips the browser (it is not opened without a display either).
 Browsing reads only from the cache and never runs the engine on its own: a level that has
 not been explored shows **Explore now**, and a stale map offers **Refresh**.
 
@@ -331,6 +335,17 @@ servers when their model list includes it (llama.cpp, OpenRouter, vLLM); otherwi
 the size is shown. Without a terminal (pipes, CI), indexing prints plain lines as before.
 The same live figures appear in the web UI while a map is explored and while a question,
 example run or walkthrough runs, with a meter for the context window.
+
+While serving, the terminal shows the same kind of display for what the browser starts:
+a status line with the address, running and finished jobs and their tokens, one line
+per running exploration, question, example run or walkthrough, and a line above for each
+finished one:
+
+```
+  ✓ map · cxplr — Code Explore › Browser exploration UI (1m12s, 119k in (62% cached) / 3k out tokens)
+serving http://127.0.0.1:41871 · 1 running · 1 done · 154k in (48% cached) / 3k out
+  ⠦ question · where are maps cached? 9s · 1 calls · ctx 35k/475k (7%) · 35k in (0% cached) / 81 out · $ rg -n "cache" src
+```
 
 A component becomes a leaf when it is not explorable, is an external system or actor,
 has fewer than `--min-lines` lines, has no files of the indexed types, or covers no
@@ -685,9 +700,9 @@ cxplr [REPO] [OPTIONS]
 | `REPO` | `.` | Repository (or directory) to explore |
 | `--index` / `--index-only` | | Index then serve / index and exit (see [Indexing](#indexing)) |
 | `--depth N\|full`, `--jobs N`, `--min-lines N` | 2, 4, 300 | Indexing scope and parallelism |
-| `--port N` | 7878 | Web UI port |
+| `--port N` | saved for the project, else free | Web UI port (see [Quick start](#quick-start)) |
 | `--host ADDR` | 127.0.0.1 | Address to listen on; keep it on loopback |
-| `--open` | | Open the browser once serving (always after `--index`) |
+| `--no-open` | | Serve without opening the browser |
 | `--engine codex\|claude\|anthropic\|openai` | configured, else `codex` | Agent that explores (see [Engines](#engines)) |
 | `--model NAME` | CLI config / `claude-sonnet-5-5` / `$OPENAI_MODEL` | Model; CLI Claude also takes aliases (`sonnet`, `opus`) |
 | `--effort LEVEL` | configured, else engine default | Reasoning effort for indexing (see [Reasoning effort](#reasoning-effort)) |
