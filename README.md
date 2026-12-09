@@ -300,7 +300,7 @@ not been explored shows **Explore now**, and a stale map offers **Refresh**.
 | `--index` | | Index, then serve and open the browser |
 | `--index-only` | | Index and exit (exit code 1 if any exploration failed) |
 | `--depth N\|full` | 2 | Levels to map: 1 = system, 2 = system and its components, …; `full` = the whole hierarchy |
-| `--jobs N` | 4 | Explorations running at the same time (1–16) |
+| `--jobs N` | 2 | Explorations running at the same time (1–16) |
 | `--min-lines N` | 300 | Components with fewer text lines stay leaves (the source view covers them) |
 | `--file-types TYPES` | all | Index only these file types: extensions or file names, e.g. `rs,toml` (see below) |
 | `--skip-file-types TYPES` | none | Leave these file types out of indexing, e.g. `md,txt` |
@@ -699,7 +699,7 @@ cxplr [REPO] [OPTIONS]
 | --- | --- | --- |
 | `REPO` | `.` | Repository (or directory) to explore |
 | `--index` / `--index-only` | | Index then serve / index and exit (see [Indexing](#indexing)) |
-| `--depth N\|full`, `--jobs N`, `--min-lines N` | 2, 4, 300 | Indexing scope and parallelism |
+| `--depth N\|full`, `--jobs N`, `--min-lines N` | 2, 2, 300 | Indexing scope and parallelism |
 | `--port N` | saved for the project, else free | Web UI port (see [Quick start](#quick-start)) |
 | `--host ADDR` | 127.0.0.1 | Address to listen on; keep it on loopback |
 | `--no-open` | | Serve without opening the browser |

@@ -108,7 +108,7 @@ struct Args {
     #[arg(long, default_value = "2", value_name = "N|full", value_parser = parse_depth)]
     depth: Depth,
     /// Explorations to run at the same time while indexing
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=16))]
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=16))]
     jobs: u16,
     /// Components with fewer text lines stay leaves while indexing
     #[arg(long, default_value_t = 300)]
